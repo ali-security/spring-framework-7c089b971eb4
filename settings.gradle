@@ -1,7 +1,9 @@
 pluginManagement {
 	repositories {
 		gradlePluginPortal()
-		maven { url 'https://repo.spring.io/plugins-release' }
+		mavenCentral()
+		// repo.spring.io/plugins-release now requires authentication; the JFrog build-info artifacts it proxied are served by JFrog directly
+		maven { url 'https://releases.jfrog.io/artifactory/oss-release-local' }
 	}
 }
 apply from: "$rootDir/gradle/build-cache-settings.gradle"

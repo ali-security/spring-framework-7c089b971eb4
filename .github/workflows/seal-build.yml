@@ -1,0 +1,123 @@
+name: Seal Build (spring-web)
+
+# Upstream Spring Framework 5.2.x ships no GitHub Actions workflow that builds
+# or tests (its CI ran on Concourse). This workflow builds the spring-web jar
+# with the project's own Gradle wrapper on Java 8 and runs spring-web's test suite.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test selector, e.g. ':spring-web:test --tests org.springframework.web.util.UriComponentsTests'. Empty runs the full spring-web suite."
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+          cache: gradle
+
+      - name: Write test-logging init script
+        run: |
+          cat > "$RUNNER_TEMP/test-logging.gradle" <<'EOF'
+          allprojects {
+            tasks.withType(Test) {
+              testLogging {
+                events "failed"
+                exceptionFormat "full"
+              }
+              afterSuite { desc, result ->
+                if (!desc.parent) {
+                  println "${project.path} test results: ${result.resultType} (${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped)"
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Build spring-web jar and run its tests
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache --init-script "$RUNNER_TEMP/test-logging.gradle" :spring-web:jar ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache --init-script "$RUNNER_TEMP/test-logging.gradle" :spring-web:jar :spring-web:test
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-web-jar
+          path: spring-web/build/libs/spring-web-5.2.11.RELEASE.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped-test report
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, re, xml.etree.ElementTree as ET
+          # Gradle's JUnit XML carries no skip message, so derive each skip's reason
+          # from the test source: the @Disabled / @EnabledFor... annotation on the
+          # method or class, or the JUnit assumption inside the method body.
+          SKIP_ANN = re.compile(r'@(Disabled|Enabled\w*|Disabled\w*)\b.*')
+          def source_reason(cls, method):
+              base = "spring-web/src/test/" + cls.split("$")[0].replace(".", "/")
+              for path in (base.replace("/test/", "/test/java/", 1) + ".java", base.replace("/test/", "/test/kotlin/", 1) + ".kt"):
+                  if os.path.exists(path):
+                      break
+              else:
+                  return None
+              lines = open(path, encoding="utf-8").read().splitlines()
+              name = method.split("(")[0]
+              for i, line in enumerate(lines):
+                  if re.search(r'\b(void|fun)\s+`?' + re.escape(name) + r'\b', line):
+                      for j in range(i - 1, max(i - 8, -1), -1):
+                          m = SKIP_ANN.search(lines[j])
+                          if m:
+                              return "annotation " + m.group(0).strip()
+                          if not lines[j].strip().startswith(("@", "//", "*", "/*")):
+                              break
+                      body = "\n".join(lines[i:i + 40])
+                      m = re.search(r'(assume\w*\((?:.|\n)*?\);)', body)
+                      if m:
+                          return "assumption " + " ".join(m.group(1).split())
+                      break
+              for line in lines:
+                  m = SKIP_ANN.search(line)
+                  if m and not line.strip().startswith("import"):
+                      return "class annotation " + m.group(0).strip()
+              return None
+          total = failed = errors = skipped = 0
+          skips = {}
+          for f in sorted(glob.glob("spring-web/build/test-results/test/*.xml")):
+              root = ET.parse(f).getroot()
+              for tc in root.iter("testcase"):
+                  total += 1
+                  if tc.find("failure") is not None:
+                      failed += 1
+                  elif tc.find("error") is not None:
+                      errors += 1
+                  else:
+                      s = tc.find("skipped")
+                      if s is not None:
+                          skipped += 1
+                          reason = (s.get("message") or "").strip()
+                          reason = reason.splitlines()[0][:200] if reason else (source_reason(tc.get("classname", ""), tc.get("name", "")) or "no reason found in source")
+                          if "EnabledForTestGroups" in reason:
+                              reason += " -- test group not enabled by default (opt-in via -PtestGroups)"
+                          elif "@Disabled" in reason:
+                              reason += " -- disabled by upstream in the test source"
+                          elif reason.startswith("assumption"):
+                              reason += " -- JUnit assumption not met for this parameter combination"
+                          skips.setdefault(reason, []).append(tc.get("classname", "") + "." + tc.get("name", ""))
+          print("=== Skipped tests by reason ===")
+          for reason, tests in sorted(skips.items()):
+              print(f"[{len(tests)}] {reason}: " + ", ".join(tests))
+          print("=== spring-web test summary ===")
+          print(f"Tests run: {total}, Passed: {total - failed - errors - skipped}, Failures: {failed}, Errors: {errors}, Skipped: {skipped}")
+          EOF
